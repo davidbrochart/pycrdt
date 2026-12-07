@@ -11,5 +11,5 @@ crate-type = ["cdylib"]
 futures-task = "0.3.34"
 serde = "1.0.229"
 serde_json = "1.0.154"
-yrs = { version = "0.28.2", features = ["sync"] }
+yrs = { git = "https://github.com/y-crdt/y-crdt.git", rev = "refs/pull/795/head" }
 pyo3 = "0.30.1"
