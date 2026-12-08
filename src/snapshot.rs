@@ -1,10 +1,9 @@
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use yrs::{Snapshot as _Snapshot, ReadTxn};
+use yrs::Snapshot as _Snapshot;
 use crate::transaction::Transaction;
 use pyo3::types::PyType;
-use yrs::updates::encoder::Encode;
-use yrs::updates::decoder::Decode;
+use yrs::lib0::{Decode, Encode};
 
 #[pyclass]
 pub struct Snapshot {

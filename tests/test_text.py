@@ -1,7 +1,9 @@
+import json
+
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Assoc, Doc, Map, ReadTransaction, StickyIndex, Text
+from pycrdt import Array, Assoc, Doc, Map, Node, NodeEvent, ReadTransaction, StickyIndex, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -35,7 +37,7 @@ def test_str():
     text2 = Text("val")
     map2 = Map({"key": text2})
     array2.append(map2)
-    assert str(array2) == '[{"key":"val"}]'
+    assert json.loads(str(array2)) == [{"attrs": {"key": {"children": list("val")}}}]
 
 
 def test_api():
@@ -149,6 +151,42 @@ def test_formatting():
     ]
 
 
+@pytest.mark.parametrize("attrs", [None, {"bold": True}])
+def test_shared_array_embed_roundtrip(attrs):
+    sender = Doc({"text": Text("ab")})
+    text = sender.get("text", type=Text)
+    array = Array(["before"])
+    text.insert_embed(1, array, attrs)
+    array.append("after")
+    assert array.to_py() == ["before", "after"]
+
+    receiver = Doc()
+    receiver.apply_update(sender.get_update())
+    remote = receiver.get("text", type=Text)
+    node, formatting = remote.diff()[1]
+    assert isinstance(node, Node)
+    assert node.children() == ["before", "after"]
+    assert formatting == attrs
+
+
+@pytest.mark.parametrize("attrs", [None, {"bold": True}])
+def test_shared_map_embed_roundtrip(attrs):
+    sender = Doc({"text": Text("ab")})
+    text = sender.get("text", type=Text)
+    value = Map({"before": "first"})
+    text.insert_embed(1, value, attrs)
+    value["after"] = "second"
+    assert value.to_py() == {"before": "first", "after": "second"}
+
+    receiver = Doc()
+    receiver.apply_update(sender.get_update())
+    remote = receiver.get("text", type=Text)
+    node, formatting = remote.diff()[1]
+    assert isinstance(node, Node)
+    assert node.attrs() == {"before": "first", "after": "second"}
+    assert formatting == attrs
+
+
 def test_insert_embed_shared_types():
     doc = Doc()
     doc["text"] = text = Text("XY")
@@ -170,9 +208,9 @@ def test_insert_embed_shared_types():
 
     diff = text.diff()
     assert diff[0] == ("X", None)
-    assert isinstance(diff[1][0], Text)
-    assert isinstance(diff[2][0], Map)
-    assert isinstance(diff[3][0], Array)
+    assert isinstance(diff[1][0], Node)
+    assert isinstance(diff[2][0], Node)
+    assert isinstance(diff[3][0], Node)
     assert diff[3][1] == {"kind": "list"}
     assert diff[4] == ("Y", None)
 
@@ -233,7 +271,13 @@ def test_observe():
 
     sub = text.observe(callback)  # noqa: F841
     text += hello
-    assert str(event).startswith("""{target: Hello, delta: [{'insert': 'Hello'}], path: [],""")
+    assert isinstance(event, NodeEvent)
+    assert str(event.target) == "Hello"
+    assert event.delta == {
+        "type": "delta",
+        "children": [{"type": "insert", "insert": "Hello"}],
+    }
+    assert event.path == []
     assert isinstance(event.transaction, ReadTransaction)
 
 
@@ -262,8 +306,33 @@ async def test_iterate_events():
         text += " Goodbye."
 
     assert len(deltas) == 2
-    assert deltas[0] == [{"insert": "Hello"}]
-    assert deltas[1] == [{"retain": 5}, {"insert": ", World!"}]
+    assert deltas[0] == {"type": "delta", "children": [{"type": "insert", "insert": "Hello"}]}
+    assert deltas[1] == {
+        "type": "delta",
+        "children": [{"type": "retain", "retain": 5}, {"type": "insert", "insert": ", World!"}],
+    }
+
+
+def test_observe_deep_text_embed():
+    doc = Doc()
+    text = doc.get("text", type=Text)
+    child = Text("old")
+    text.insert_embed(0, child)
+    events = []
+    subscription = text.observe_deep(events.extend)
+
+    child.insert(0, "new ")
+
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, NodeEvent)
+    assert str(event.target) == "new old"
+    assert event.path == [0]
+    assert event.delta == {
+        "type": "delta",
+        "children": [{"type": "insert", "insert": "new "}],
+    }
+    text.unobserve(subscription)
 
 
 @pytest.mark.parametrize("serialize", ["to_json", "encode"])

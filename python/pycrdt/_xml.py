@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterator, overload
 
-from ._base import BaseEvent, BaseType, base_types, event_types
+from ._base import BaseType, base_types
 from ._pycrdt import XmlElement as _XmlElement
-from ._pycrdt import XmlEvent as _XmlEvent
+from ._node import NodeEvent as XmlEvent
 from ._pycrdt import XmlFragment as _XmlFragment
 from ._pycrdt import XmlText as _XmlText
 
@@ -52,7 +52,8 @@ class _XmlBaseMixin(BaseType):
         """
         The parent of this node, if any.
         """
-        inner = self.integrated.parent()
+        with self.doc.transaction() as txn:
+            inner = self.integrated.parent(txn._txn)
         if inner is None:
             return None
         return _integrated_to_wrapper(self.doc, inner)
@@ -187,7 +188,8 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
     @property
     def tag(self) -> str | None:
         """The element's tag, if any."""
-        return self.integrated.tag()
+        with self.doc.transaction() as txn:
+            return self.integrated.tag(txn._txn)
 
 
 class XmlText(_XmlTraitMixin):
@@ -300,9 +302,7 @@ class XmlText(_XmlTraitMixin):
             A list of formatted chunks that the current text corresponds to.
                 Each list item is a tuple containing the chunk's contents and formatting attributes.
                 The contents is usually the text as a string, but may be other data for embedded
-                objects. Embedded shared types are returned as their pycrdt type (e.g. an
-                [Array][pycrdt.Array], [Map][pycrdt.Map], [Text][pycrdt.Text] or
-                [XmlText][pycrdt.XmlText]).
+                objects. Embedded shared nodes are returned as [Node][pycrdt.Node] objects.
         """
         with self.doc.transaction() as txn:
             return [
@@ -326,10 +326,6 @@ class XmlText(_XmlTraitMixin):
     def clear(self) -> None:
         """Removes the entire range of characters."""
         del self[:]
-
-
-class XmlEvent(BaseEvent):
-    __slots__ = ["children_changed", "target", "path", "delta", "keys", "transaction"]
 
 
 class XmlAttributesView:
@@ -579,4 +575,3 @@ class XmlChildrenView:
 base_types[_XmlFragment] = XmlFragment
 base_types[_XmlElement] = XmlElement
 base_types[_XmlText] = XmlText
-event_types[_XmlEvent] = XmlEvent

@@ -6,7 +6,7 @@ from textwrap import dedent
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group, sleep
 from anyio.abc import TaskStatus
-from pycrdt import Array, Doc, Map, Text
+from pycrdt import Array, Doc, Map, Node, NodeEvent, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -29,6 +29,129 @@ def encode_client_id(client_id_bytes):
             j |= 0x80
         b.append(j)
     return bytes(b)
+
+
+def test_node_round_trips_attributes_children_and_empty_nodes():
+    sender = Doc()
+    root = sender.get("root", type=Node)
+    with sender.transaction():
+        root.set_attr("title", "Groceries")
+        root.insert(0, "Milk")
+        root.set_node_attr("empty")
+        paragraph = root.insert_node(1, name="p")
+        paragraph.insert_text(0, "Hello")
+
+    receiver = Doc()
+    receiver.apply_update(sender.get_update())
+    root = receiver["root"]
+    assert isinstance(root, Node)
+    assert root.get_attr("title") == "Groceries"
+    assert root.get_child(0) == "Milk"
+    assert root.get_child(1).to_xml() == "<p>Hello</p>"
+    empty = root.get_attr("empty")
+    assert isinstance(empty, Node)
+    assert empty.attrs() == {}
+    assert empty.children() == []
+    empty.set_attr("key", "value")
+    empty.insert(0, "child")
+    assert empty.attrs() == {"key": "value"}
+    assert empty.children() == ["child"]
+
+
+def test_node_assigns_fresh_node_by_key():
+    doc = Doc()
+    root = doc.get("root", type=Node)
+    root["metadata"] = metadata = Node()
+    metadata["published"] = False
+
+    assert metadata.doc is doc
+    assert root["metadata"]["published"] is False
+    with pytest.raises(ValueError, match="already attached"):
+        root["alias"] = metadata
+    with pytest.raises(KeyError):
+        root["alias"]
+
+    replica = Doc()
+    replica.apply_update(doc.get_update())
+    assert replica.get("root", type=Node)["metadata"]["published"] is False
+
+
+def test_node_event_combines_attribute_and_child_changes():
+    doc = Doc()
+    node = doc.get("node", type=Node)
+    other = doc.get("other", type=Node)
+    events = []
+
+    def observe(event):
+        assert isinstance(event, NodeEvent)
+        assert event.target.get_attr("title") == "Groceries"
+        assert event.target.children() == ["Milk"]
+        events.append(event)
+
+    subscription = node.observe(observe)
+    other.insert(0, "unrelated")
+    assert events == []
+
+    with doc.transaction():
+        node.set_attr("title", "Groceries")
+        node.insert(0, "Milk")
+
+    assert len(events) == 1
+    assert events[0].delta == {
+        "type": "delta",
+        "attrs": {"title": {"type": "insert", "value": "Groceries"}},
+        "children": [{"type": "insert", "insert": ["Milk"]}],
+    }
+
+    node.unobserve(subscription)
+    node.set_attr("title", "Changed")
+    assert len(events) == 1
+
+
+def test_node_event_delta_matches_yjs_shape():
+    doc = Doc()
+    node = doc.get("node", type=Node)
+    text = doc.get("node", type=Text)
+    deltas = []
+    subscription = node.observe(lambda event: deltas.append(event.delta))
+
+    text.insert(0, "abc", {"bold": True})
+    text.format(1, 2, {"italic": True})
+    node.remove_children(1)
+    node.set_attr("key", "first")
+    node.set_attr("key", "second")
+    node.remove_attr("key")
+    with doc.transaction():
+        child = node.insert_node(2, name="p")
+        child.insert_text(0, "embedded")
+    node.set_node_attr("nested", name="q")
+
+    assert deltas == [
+        {
+            "type": "delta",
+            "children": [{"type": "insert", "insert": "abc", "format": {"bold": True}}],
+        },
+        {
+            "type": "delta",
+            "children": [
+                {"type": "retain", "retain": 1},
+                {"type": "retain", "retain": 1, "format": {"italic": True}},
+            ],
+        },
+        {"type": "delta", "children": [{"type": "retain", "retain": 1}, {"delete": 1}]},
+        {"type": "delta", "attrs": {"key": {"type": "insert", "value": "first"}}},
+        {"type": "delta", "attrs": {"key": {"type": "insert", "value": "second"}}},
+        {"type": "delta", "attrs": {"key": {"type": "delete"}}},
+        {
+            "type": "delta",
+            "children": [
+                {"type": "retain", "retain": 2},
+                {"type": "insert", "insert": [{"name": "p", "children": ["embedded"]}]},
+            ],
+        },
+        {"type": "delta", "attrs": {"nested": {"type": "insert", "value": {"name": "q"}}}},
+    ]
+    node.unobserve(subscription)
 
 
 def test_api():
@@ -142,7 +265,7 @@ def test_subdoc_is_always_the_same_object():
     assert map0["subdoc"] is subdoc
     assert list(map0.values()) == [subdoc]
     assert array0[0] is array_subdoc
-    assert events[0].delta[0]["insert"][0] is array_subdoc
+    assert events[0].delta["children"][0]["insert"][0] is array_subdoc
     remote_doc = Doc()
     remote_doc.apply_update(doc.get_update())
     remote_map = remote_doc.get("map", type=Map)
@@ -154,21 +277,74 @@ def test_subdocs_with_the_same_guid():
     doc = Doc()
     subdoc0 = Doc(guid="subdoc")
     subdoc1 = Doc(guid="subdoc")
-    doc["map"] = map0 = Map({"subdoc0": subdoc0, "subdoc1": subdoc1})
+    doc["map"] = map0 = Map({"subdoc0": subdoc0})
 
+    with pytest.raises(ValueError, match="GUID already exists"):
+        map0["subdoc1"] = subdoc1
     assert map0["subdoc0"] is subdoc0
-    assert map0["subdoc1"] is subdoc1
+    assert "subdoc1" not in map0
+    subdoc1.get("text", type=Text).insert(0, "still standalone")
+
+
+def test_remote_replacement_invalidates_subdocument_handle():
+    local = Doc()
+    local_map = local.get("map", type=Map)
+    original = Doc(guid="child")
+    local_map["child"] = original
+    remote = Doc()
+    remote.apply_update(local.get_update())
+    remote_map = remote.get("map", type=Map)
+    del remote_map["child"]
+    remote_map["child"] = Doc(guid="child")
+
+    local.apply_update(remote.get_update(local.get_state()))
+    replacement = local_map["child"]
+    assert replacement is not original
+    assert replacement.guid == original.guid
+    with pytest.raises(RuntimeError, match="no longer attached"):
+        original.get_update()
+    replacement.get("text", type=Text).insert(0, "new")
+    assert str(replacement.get("text", type=Text)) == "new"
+
+
+def test_subdocument_transaction_can_retry_after_parent_transaction():
+    parent = Doc()
+    child = Doc(allow_multithreading=True)
+    parent.get("map", type=Map)["child"] = child
+
+    with parent.transaction():
+        with pytest.raises(RuntimeError, match="Already in a transaction"):
+            with child.new_transaction(timeout=0):
+                pytest.fail("child acquired its parent's active document")
+
+    with child.new_transaction(timeout=0):
+        child.get("text", type=Text).insert(0, "recovered")
+
+
+def test_node_subdocuments():
+    parent = Doc()
+    node = parent.get("node", type=Node)
+    indexed = Doc()
+    named = Doc()
+    node.insert(0, indexed)
+    node.set_attr("named", named)
+
+    assert node.get_child(0) is indexed
+    assert node.get_attr("named") is named
+    named.get("text", type=Text).insert(0, "editable")
+    assert str(named.get("text", type=Text)) == "editable"
 
 
 def test_subdoc_transaction_origin():
     doc = Doc()
     doc["map"] = map0 = Map({"subdoc": Doc()})
     origins = []
-    text = map0["subdoc"].get("text", type=Text)
+    subdoc = map0["subdoc"]
+    text = subdoc.get("text", type=Text)
     sub = text.observe(lambda event: origins.append(event.transaction.origin))  # noqa: F841
 
-    with map0["subdoc"].transaction(origin="origin0"):
-        map0["subdoc"].get("text", type=Text).insert(0, "a")
+    with subdoc.transaction(origin="origin0"):
+        text.insert(0, "a")
 
     assert origins == ["origin0"]
 
@@ -179,7 +355,7 @@ def test_doc_in_event():
     events = []
     sub = array.observe(partial(callback, events))  # noqa: F841
     array.append(Doc())
-    assert isinstance(events[0].delta[0]["insert"][0], Doc)
+    assert isinstance(events[0].delta["children"][0]["insert"][0], Doc)
 
 
 def test_insert_doc_in_transaction():
@@ -293,12 +469,13 @@ def test_roots():
     update = remote_doc.get_update()
     local_doc.apply_update(update)
     roots = dict(local_doc)
-    assert roots["a"] is None
-    assert roots["b"] is None
-    assert roots["c"] is None
-    # assert str(roots["a"]) == "foo"
-    # assert list(roots["b"]) == [5, 2, 8]
-    # assert dict(roots["c"]) == None  # {"k1": 1, "k2": 2}
+    assert all(isinstance(root, Node) for root in roots.values())
+    assert str(roots["a"]) == "foo"
+    assert roots["b"].children() == [5, 2, 8]
+    assert roots["c"].attrs() == {"k1": 1, "k2": 2}
+    assert str(local_doc.get("a", type=Text)) == "foo"
+    assert list(local_doc.get("b", type=Array)) == [5, 2, 8]
+    assert dict(local_doc.get("c", type=Map)) == {"k1": 1, "k2": 2}
 
 
 def test_empty_update():

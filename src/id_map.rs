@@ -9,8 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use yrs::block::BlockRange;
-use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
+use yrs::lib0::{Decode, Encode};
 use yrs::{
     Any, AttrRange as _AttrRange, ClientID, ContentAttribute as _ContentAttribute, Diff,
     IdMap as _IdMap, ID,
@@ -183,6 +182,9 @@ impl IdMap {
     ///
     /// Inserting an empty attribute list or a zero-length range is a no-op.
     pub fn insert(&mut self, client: u64, clock: u32, length: u32, attributes: Vec<ContentAttribute>) {
+        if attributes.is_empty() || length == 0 {
+            return;
+        }
         let range = BlockRange::new(ID::new(ClientID::new(client), clock), length);
         self.inner.insert(range, IdMap::extract_attrs(attributes));
     }
@@ -336,7 +338,7 @@ impl IdMap {
     #[staticmethod]
     pub fn from_set(id_set: &IdSet, attributes: Vec<ContentAttribute>) -> IdMap {
         IdMap {
-            inner: _IdMap::from_set(id_set.inner().clone(), IdMap::extract_attrs(attributes)),
+            inner: _IdMap::from_set(id_set.inner(), IdMap::extract_attrs(attributes)),
         }
     }
 

@@ -94,16 +94,27 @@ def test_typed():
 
     my_other_doc = Doc()
     my_other_doc.apply_update(update)
-    my_map = my_other_doc.get("my_typed_map", type=Map)
-    assert my_map.to_py() == {
-        "key0": "foo",
-        "key1": 123.0,
-        "key2": {"k0": False},
-        "key3": [1.0, 2.0, 3.0],
-        "key4": "bar",
-    }
-    my_array = my_other_doc.get("my_array", type=Array[bool])
-    assert my_array.to_py() == [False, True]
+    replica = MyTypedDoc(my_other_doc)
+    my_map = replica.my_typed_map
+    assert my_map.key0 == "foo"
+    assert my_map.key1 == 123
+    assert my_map.key2.k0 is False
+    assert my_map.key3.to_py() == [1, 2, 3]
+    my_map.key3.append(4)
+    assert replica.my_typed_map.key3.to_py() == [1, 2, 3, 4]
+    assert my_map.key4 == "bar"
+    assert [replica.my_array[i] for i in range(len(replica.my_array))] == [False, True]
+
+
+def test_typed_array_nested_map():
+    class NestedArray(TypedArray[MyTypedMap0]):
+        type: MyTypedMap0
+
+    doc = Doc()
+    array = NestedArray(doc.get("items", type=Array))
+    array.append(MyTypedMap0())
+    array[0].k0 = True
+    assert array[0].k0 is True
 
 
 def test_typed_missing_key():

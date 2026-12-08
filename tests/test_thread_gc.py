@@ -96,10 +96,7 @@ def make_object(kind):
         else:
             event.target
             event.path
-            if kind == "map_event":
-                event.keys
-            else:
-                event.delta
+            event.delta
             event.transaction
         captured.append(event.transaction if kind == "borrowed_transaction" else event)
 

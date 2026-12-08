@@ -135,6 +135,27 @@ def test_undo_redo_stacks():
     assert len(undo_manager.redo_stack) == 2
 
 
+def test_clear_across_subdocuments_in_the_same_tree():
+    parent = Doc()
+    children = parent.get("children", type=Array)
+    left = Doc()
+    right = Doc()
+    children.extend([left, right])
+    left_text = left.get("text", type=Text)
+    right_text = right.get("text", type=Text)
+    manager = UndoManager(scopes=[left_text, right_text], capture_timeout_millis=0)
+
+    left_text += "left"
+    right_text += "right"
+    assert manager.undo()
+    assert str(right_text) == ""
+    assert str(left_text) == "left"
+
+    manager.clear()
+    assert not manager.can_undo()
+    assert not manager.can_redo()
+
+
 def test_origin():
     doc = Doc()
     doc["text"] = text = Text()

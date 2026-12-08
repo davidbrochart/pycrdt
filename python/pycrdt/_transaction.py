@@ -53,21 +53,21 @@ class Transaction:
         self._timeout = -1 if timeout is None else timeout
 
     def __enter__(self, _acquire_transaction: bool = True) -> Self:
-        self._leases += 1
         if self._txn is None:
-            if (
-                self._doc._allow_multithreading
-                and _acquire_transaction
-                and not self._doc._txn_lock.acquire(timeout=self._timeout)
-            ):
+            acquire_lock = self._doc._allow_multithreading and _acquire_transaction
+            if acquire_lock and not self._doc._txn_lock.acquire(timeout=self._timeout):
                 raise TimeoutError("Could not acquire transaction")
-            if self._origin_hash is not None:
-                self._txn = self._doc._doc.create_transaction_with_origin(self._origin_hash)
-                # register the origin only while the transaction is in progress, because
-                # other transactions with the same origin may be waiting for it to finish
-                self._doc._origins[self._origin_hash] = self._origin
-            else:
-                self._txn = self._doc._doc.create_transaction()
+            try:
+                if self._origin_hash is not None:
+                    self._txn = self._doc._doc.create_transaction_with_origin(self._origin_hash)
+                    self._doc._origins[self._origin_hash] = self._origin
+                else:
+                    self._txn = self._doc._doc.create_transaction()
+            except BaseException:
+                if acquire_lock:
+                    self._doc._txn_lock.release()
+                raise
+        self._leases += 1
         self._doc._txn = self
         return self
 
@@ -119,11 +119,29 @@ class Transaction:
                     evicted.clear()
 
     async def __aenter__(self, _acquire_transaction: bool = True) -> Self:
-        if self._leases == 0:
-            self._doc._task_group = await create_task_group().__aenter__()
-        elif self._doc._task_group is None:
-            raise RuntimeError("Already in a non-async transaction")
-        return self.__enter__(_acquire_transaction)
+        if self._leases:
+            if self._doc._task_group is None:
+                raise RuntimeError("Already in a non-async transaction")
+            return self.__enter__(_acquire_transaction)
+
+        task_group = create_task_group()
+        self.__enter__(_acquire_transaction)
+        try:
+            self._doc._task_group = await task_group.__aenter__()
+        except BaseException:
+            assert self._txn is not None
+            try:
+                self._txn.drop()
+            finally:
+                self._txn = None
+                self._leases = 0
+                self._doc._txn = None
+                if self._origin_hash is not None:
+                    self._doc._origins.pop(self._origin_hash, None)
+                if _acquire_transaction and self._doc._allow_multithreading:
+                    self._doc._txn_lock.release()
+            raise
+        return self
 
     async def __aexit__(
         self,
@@ -195,7 +213,14 @@ class NewTransaction(Transaction):
                 raise TimeoutError("Could not acquire transaction")
         else:
             await self._doc._txn_async_lock.acquire()
-        return await super().__aenter__(_acquire_transaction=False)
+        try:
+            return await super().__aenter__(_acquire_transaction=False)
+        except BaseException:
+            if self._doc._allow_multithreading:
+                self._doc._txn_lock.release()
+            else:
+                self._doc._txn_async_lock.release()
+            raise
 
     async def __aexit__(
         self,

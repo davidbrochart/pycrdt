@@ -4,7 +4,7 @@ from functools import partial
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Doc, Map, Text
+from pycrdt import Array, Doc, Map, Node, NodeEvent, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -28,7 +28,9 @@ def test_str():
     array1 = Array([0, 1, map2])
     map0 = Map({"key1": array1})
     doc["map"] = map0
-    assert str(map0) == '{"key1":[0,1,{"key2":"val2"}]}'
+    assert json.loads(str(map0)) == {
+        "key1": {"children": [0, 1, {"attrs": {"key2": "val2"}}]},
+    }
 
 
 def test_nested():
@@ -39,9 +41,9 @@ def test_nested():
     map0 = Map({"text1": text1, "array1": array1, "map1": map1})
     doc["map"] = map0
     ref = {
-        "text1": "my_text",
-        "array1": [0, "foo", 2],
-        "map1": {"bar": "baz", "foo": [3, 4, 5]},
+        "text1": {"children": list("my_text")},
+        "array1": {"children": [0, "foo", 2]},
+        "map1": {"attrs": {"bar": "baz", "foo": [3, 4, 5]}},
     }
     assert json.loads(str(map0)) == ref
 
@@ -100,26 +102,29 @@ def test_api():
     nested_doc = Doc()
     nested_doc["text"] = Text("text in subdoc")
     map0.update({"baz": nested_doc})
+    assert str(map0["baz"]["text"]) == "text in subdoc"
     v = map0.pop("baz")
-    assert str(v["text"]) == "text in subdoc"
+    assert v is nested_doc
+    with pytest.raises(RuntimeError, match="Subdocument is no longer attached"):
+        v["text"]
     assert str(map0) == "{}"
 
     nested_text = Text("abc")
     map0.update({"baz": nested_text})
     v = map0.pop("baz")
-    assert v == "abc"
+    assert v == {"name": None, "attrs": {}, "children": list("abc")}
     assert str(map0) == "{}"
 
     nested_array = Array([1, 2, 3])
     map0.update({"baz": nested_array})
     v = map0.pop("baz")
-    assert v == [1.0, 2.0, 3.0]
+    assert v == {"name": None, "attrs": {}, "children": [1, 2, 3]}
     assert str(map0) == "{}"
 
     nested_map = Map({"x": "y"})
     map0.update({"baz": nested_map})
     v = map0.pop("baz")
-    assert v == {"x": "y"}
+    assert v == {"name": None, "attrs": {"x": "y"}, "children": []}
     assert str(map0) == "{}"
 
 
@@ -128,7 +133,14 @@ def test_to_py():
     submap = Map({"foo": "bar"})
     subarray = Array([0, submap])
     doc["map_"] = map_ = Map({"key0": "val0", "key1": subarray})
-    assert map_.to_py() == {"key0": "val0", "key1": [0, {"foo": "bar"}]}
+    assert map_.to_py() == {
+        "key0": "val0",
+        "key1": {
+            "name": None,
+            "attrs": {},
+            "children": [0, {"name": None, "attrs": {"foo": "bar"}, "children": []}],
+        },
+    }
 
 
 @pytest.mark.parametrize("method", ["keys", "values", "items"])
@@ -160,32 +172,40 @@ def test_iteration_shared_types_and_subdocs(method: str):
         }
     )
 
-    iterator = iter(getattr(map0, method)())
     if method == "items":
-        entries = dict(iterator)
+        entries = dict(map0.items())
+        assert set(entries) == {"Text", "Array", "Map", "Doc"}
+        text_node = entries["Text"]
+        array_node = entries["Array"]
+        map_node = entries["Map"]
+        child_doc = entries["Doc"]
     else:
-        entries = {type(value).__name__: value for value in iterator}
+        values = list(map0.values())
+        nodes = [value for value in values if isinstance(value, Node)]
+        assert len(values) == 4
+        assert len(nodes) == 3
+        text_node = next(node for node in nodes if str(node) == "hello")
+        array_node = next(node for node in nodes if node.children() == [1])
+        map_node = next(node for node in nodes if node.attrs() == {"key": "value"})
+        child_doc = next(value for value in values if isinstance(value, Doc))
 
-    assert set(entries) == {"Text", "Array", "Map", "Doc"}
-    for name, cls in [("Text", Text), ("Array", Array), ("Map", Map), ("Doc", Doc)]:
-        assert isinstance(entries[name], cls)
-    for name in ("Text", "Array", "Map"):
-        assert entries[name].doc is doc
+    for node in (text_node, array_node, map_node):
+        assert isinstance(node, Node)
+        assert node.doc is doc
+    assert str(text_node) == "hello"
+    assert array_node.children() == [1]
+    assert map_node.attrs() == {"key": "value"}
+    assert child_doc is subdoc
+    assert str(child_doc["text"]) == "subdoc"
 
-    assert str(entries["Text"]) == "hello"
-    assert entries["Array"].to_py() == [1]
-    assert entries["Map"].to_py() == {"key": "value"}
-    assert entries["Doc"].guid == subdoc.guid
-    assert str(entries["Doc"]["text"]) == "subdoc"
-
-    entries["Text"] += "!"
-    entries["Array"].append(2)
-    entries["Map"]["key"] = "updated"
-    subdoc_text = entries["Doc"]["text"]
+    text_node.insert_text(5, "!")
+    array_node.insert(1, 2)
+    map_node.set_attr("key", "updated")
+    subdoc_text = child_doc["text"]
     subdoc_text += "!"
     assert str(map0["Text"]) == "hello!"
-    assert map0["Array"].to_py() == [1, 2]
-    assert map0["Map"].to_py() == {"key": "updated"}
+    assert map0["Array"].children() == [1, 2]
+    assert map0["Map"].attrs() == {"key": "updated"}
     assert str(subdoc["text"]) == "subdoc!"
 
 
@@ -228,12 +248,11 @@ def test_prelim_to_py():
     assert nested_items[0] is nested_text
     doc = Doc()
     doc["map0"] = map0
-    assert isinstance(map0["text"], Text)
-    assert isinstance(map0["array"], Array)
-    assert isinstance(map0["map"], Map)
-    assert isinstance(map0["map"]["key"], Array)
-    assert isinstance(map0["map"]["key"][0], Text)
-    assert str(map0["map"]["key"][0]) == "bar"
+    assert all(isinstance(value, Node) for value in map0.values())
+    child = map0["map"].get_attr("key")
+    assert isinstance(child, Node)
+    assert isinstance(child.get_child(0), Node)
+    assert str(child.get_child(0)) == "bar"
 
 
 def test_observe():
@@ -244,9 +263,11 @@ def test_observe():
 
     sub = map0.observe(partial(callback, events))
     map0["0"] = 0
-    assert str(events[0]).startswith(
-        """{target: {"0":0}, keys: {'0': {'action': 'add', 'newValue': 0.0}}, path: [],"""
-    )
+    event = events[0]
+    assert isinstance(event, NodeEvent)
+    assert event.target.attrs() == {"0": 0}
+    assert event.delta == {"type": "delta", "attrs": {"0": {"type": "insert", "value": 0}}}
+    assert event.path == []
     events.clear()
     map0.unobserve(sub)
     map0["1"] = 1
@@ -255,13 +276,33 @@ def test_observe():
     deep_events = []
     sub = map1.observe_deep(partial(callback_deep, deep_events))
     map1["1"] = 1
-    assert str(deep_events[0][0]).startswith(
-        """{target: {"1":1}, keys: {'1': {'action': 'add', 'newValue': 1.0}}, path: [],"""
-    )
+    event = deep_events[0][0]
+    assert isinstance(event, NodeEvent)
+    assert event.target.attrs() == {"1": 1}
+    assert event.delta == {"type": "delta", "attrs": {"1": {"type": "insert", "value": 1}}}
+    assert event.path == []
     deep_events.clear()
     map1.unobserve(sub)
     map1["0"] = 0
     assert deep_events == []
+
+
+def test_observe_deep_map_attribute_changes():
+    doc = Doc()
+    child = Map({"key": "old"})
+    doc["root"] = root = Map({"child": child})
+    events = []
+    subscription = root.observe_deep(events.extend)
+
+    child["key"] = "new"
+    del child["key"]
+
+    assert [event.path for event in events] == [["child"], ["child"]]
+    assert [event.delta for event in events] == [
+        {"type": "delta", "attrs": {"key": {"type": "insert", "value": "new"}}},
+        {"type": "delta", "attrs": {"key": {"type": "delete"}}},
+    ]
+    root.unobserve(subscription)
 
 
 async def test_iterate_events():
@@ -274,8 +315,7 @@ async def test_iterate_events():
             task_status.started()
             idx = 0
             async for event in events:
-                print(event)
-                keys.append(event.keys)
+                keys.append(event.delta["attrs"])
                 if idx == 1:
                     done_event.set()
                     return
@@ -290,8 +330,8 @@ async def test_iterate_events():
         map0["key2"] = " Goodbye."
 
     assert len(keys) == 2
-    assert keys[0] == {"key0": {"action": "add", "newValue": "Hello"}}
-    assert keys[1] == {"key1": {"action": "add", "newValue": ", World!"}}
+    assert keys[0] == {"key0": {"type": "insert", "value": "Hello"}}
+    assert keys[1] == {"key1": {"type": "insert", "value": ", World!"}}
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ from functools import partial
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text
+from pycrdt import Array, Assoc, Doc, Map, Node, NodeEvent, StickyIndex, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -31,7 +31,12 @@ def test_str():
     map1 = Map({"foo": array1})
     array0 = Array([0, 1, None, map1])
     doc["array"] = array0
-    assert str(array0) == '[0,1,null,{"foo":[2,3,{"key":"val"}]}]'
+    assert json.loads(str(array0)) == [
+        0,
+        1,
+        None,
+        {"attrs": {"foo": {"children": [2, 3, {"attrs": {"key": "val"}}]}}},
+    ]
 
 
 def test_nested():
@@ -43,13 +48,15 @@ def test_nested():
     array0 = Array([text1, array1, map1])
     doc["array"] = array0
     ref = [
-        "my_text1",
-        [0, "foo", 2],
-        {"bar": "hello", "foo": [3, 4, 5], "baz": "my_text2"},
+        {"children": list("my_text1")},
+        {"children": [0, "foo", 2]},
+        {"attrs": {"bar": "hello", "foo": [3, 4, 5], "baz": {"children": list("my_text2")}}},
     ]
     assert json.loads(str(array0)) == ref
-    assert isinstance(array0[2], Map)
-    assert isinstance(array0[2]["baz"], Text)
+    assert isinstance(array0[2], Node)
+    baz = array0[2].get_attr("baz")
+    assert isinstance(baz, Node)
+    assert str(baz) == "my_text2"
 
 
 def test_array():
@@ -100,7 +107,7 @@ def test_array():
 
     assert events == [
         {
-            "delta": [{"insert": ref}],
+            "delta": {"type": "delta", "children": [{"type": "insert", "insert": ref}]},
             "path": [],
         }
     ]
@@ -131,9 +138,11 @@ def test_observe():
 
     sid4 = array.observe_deep(cb)
     array.append("bar")
-    assert str(deep_events[0][0]).startswith(
-        """{target: ["bar"], delta: [{'insert': ['bar']}], path: [],"""
-    )
+    event = deep_events[0][0]
+    assert isinstance(event, NodeEvent)
+    assert event.target.children() == ["bar"]
+    assert event.delta == {"type": "delta", "children": [{"type": "insert", "insert": ["bar"]}]}
+    assert event.path == []
     deep_events.clear()
     array.unobserve(sid4)
     array.append("baz")
@@ -158,26 +167,29 @@ def test_api():
     nested_doc = Doc()
     nested_doc["text"] = Text("text in subdoc")
     array.insert(0, nested_doc)
+    assert str(array[0]["text"]) == "text in subdoc"
     v = array.pop()
-    assert str(v["text"]) == "text in subdoc"
+    assert v is nested_doc
+    with pytest.raises(RuntimeError, match="Subdocument is no longer attached"):
+        v["text"]
     assert str(array) == "[]"
 
     nested_text = Text("abc")
     array.insert(0, nested_text)
     v = array.pop()
-    assert v == "abc"
+    assert v == {"name": None, "attrs": {}, "children": list("abc")}
     assert str(array) == "[]"
 
     nested_array = Array([4, 5, 6])
     array.insert(0, nested_array)
     v = array.pop()
-    assert v == [4.0, 5.0, 6.0]
+    assert v == {"name": None, "attrs": {}, "children": [4, 5, 6]}
     assert str(array) == "[]"
 
     nested_map = Map({"x": "y"})
     array.insert(0, nested_map)
     v = array.pop()
-    assert v == {"x": "y"}
+    assert v == {"name": None, "attrs": {"x": "y"}, "children": []}
     assert str(array) == "[]"
 
     # insert
@@ -321,7 +333,14 @@ def test_to_py():
     submap = Map({"foo": "bar"})
     subarray = Array([1, submap])
     doc["array"] = array = Array([0, subarray])
-    assert array.to_py() == [0, [1, {"foo": "bar"}]]
+    assert array.to_py() == [
+        0,
+        {
+            "name": None,
+            "attrs": {},
+            "children": [1, {"name": None, "attrs": {"foo": "bar"}, "children": []}],
+        },
+    ]
 
 
 def test_prelim_to_py():
@@ -336,12 +355,11 @@ def test_prelim_to_py():
     assert nested_items[0] is nested_text
     doc = Doc()
     doc["array"] = array
-    assert isinstance(array[0], Text)
-    assert isinstance(array[1], Array)
-    assert isinstance(array[2], Map)
-    assert isinstance(array[2]["key"], Array)
-    assert isinstance(array[2]["key"][0], Text)
-    assert str(array[2]["key"][0]) == "bar"
+    assert all(isinstance(value, Node) for value in array)
+    child = array[2].get_attr("key")
+    assert isinstance(child, Node)
+    assert isinstance(child.get_child(0), Node)
+    assert str(child.get_child(0)) == "bar"
 
 
 async def test_iterate_events():
@@ -393,14 +411,21 @@ async def test_iterate_events():
             send_stream.close()
 
     assert len(deltas) == 2
-    assert deltas[0] == [{"insert": ["Hello"]}]
+    assert deltas[0] == {"type": "delta", "children": [{"type": "insert", "insert": ["Hello"]}]}
     assert paths[0] == []
-    assert len(deltas[1]) == 2
-    assert deltas[1][0] == {"retain": 1}
-    assert deltas[1][1]["insert"][0].to_py() == [", World!", "Good", "bye."]
+    assert deltas[1] == {
+        "type": "delta",
+        "children": [
+            {"type": "retain", "retain": 1},
+            {"type": "insert", "insert": [{"children": [", World!"]}]},
+        ],
+    }
     assert paths[1] == []
     assert len(deltas_deep) == 1
-    assert deltas_deep[0] == [{"retain": 1}, {"insert": ["Good"]}]
+    assert deltas_deep[0] == {
+        "type": "delta",
+        "children": [{"type": "retain", "retain": 1}, {"type": "insert", "insert": ["Good"]}],
+    }
     assert paths_deep[0] == [1]
 
 

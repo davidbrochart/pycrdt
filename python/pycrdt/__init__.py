@@ -3,15 +3,15 @@ from pkgutil import extend_path
 __path__ = extend_path(__path__, __name__)
 
 from ._array import Array as Array
-from ._array import ArrayEvent as ArrayEvent
 from ._array import TypedArray as TypedArray
 from ._awareness import Awareness as Awareness
 from ._awareness import is_awareness_disconnect_message as is_awareness_disconnect_message
 from ._doc import Doc as Doc
 from ._doc import TypedDoc as TypedDoc
 from ._map import Map as Map
-from ._map import MapEvent as MapEvent
 from ._map import TypedMap as TypedMap
+from ._node import Node as Node
+from ._node import NodeEvent as NodeEvent
 from ._provider import Channel as Channel
 from ._provider import Provider as Provider
 from ._pycrdt import AttrRange as AttrRange
@@ -38,7 +38,6 @@ from ._sync import read_message as read_message
 from ._sync import write_message as write_message
 from ._sync import write_var_uint as write_var_uint
 from ._text import Text as Text
-from ._text import TextEvent as TextEvent
 from ._transaction import NewTransaction as NewTransaction
 from ._transaction import ReadTransaction as ReadTransaction
 from ._transaction import Transaction as Transaction

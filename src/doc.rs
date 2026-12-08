@@ -1,38 +1,133 @@
-use crate::thread_affinity::{CallbackPtr, CallbackRef, CallbackScope, CallbackLifetime, ThreadAffinity};
+use crate::thread_affinity::{CallbackPtr, CallbackScope, CallbackLifetime, ThreadAffinity};
 use pyo3::prelude::*;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyString};
-use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 use yrs::{
-    ClientID, Doc as _Doc, Uuid, Options, ReadTxn, StateVector, SubdocsEvent as _SubdocsEvent, Transact, TransactionCleanupEvent, TransactionMut, Update, WriteTxn
+    ClientID, Doc as _Doc, In, NodeID, NodeRef, Options, Out, Reporter, StateVector, Subdocs, Update, Uuid
 };
-use yrs::updates::encoder::{Encode, Encoder};
-use yrs::updates::decoder::Decode;
+use yrs::lib0::{Decode, Encode, Encoder, EncoderV1};
 use crate::text::Text;
 use crate::array::Array;
 use crate::map::Map;
-use crate::transaction::Transaction;
-use crate::subscription::{Subscription, NEXT_KEY};
-use crate::type_conversions::ToPython;
+use crate::node::{Node, NodeEvent};
+use crate::transaction::{DocumentLocation, DocumentSlot, ReadTransaction, SubdocLink, Transaction, WriteTransaction};
+use crate::subscription::{Callback, Subscription};
+use crate::undo::UndoTracker;
 use crate::xml::XmlFragment;
 
 
 #[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Doc {
-    pub doc: _Doc,
+    pub(crate) doc: Arc<DocumentSlot>,
+    guid: Uuid,
+    client_id: ClientID,
+    observers: Arc<Mutex<DocObservers>>,
 }
 
 impl Doc {
     pub fn from(doc: _Doc) -> Self {
-        Doc { doc }
+        let guid = doc.guid().clone();
+        let client_id = doc.client_id();
+        Self::with_location(DocumentLocation::Root(Some(Box::new(doc))), guid, client_id)
+    }
+
+    pub(crate) fn guid_ref(&self) -> &Uuid {
+        &self.guid
+    }
+
+    pub(crate) fn begin_transaction(&self, origin: Option<i128>) -> PyResult<Transaction> {
+        Transaction::from_doc(self.doc.clone(), self.observers.clone(), origin)
+    }
+
+    pub(crate) fn document_path(&self) -> (Arc<DocumentSlot>, Vec<SubdocLink>) {
+        let mut root = self.doc.clone();
+        let mut path = Vec::new();
+        loop {
+            let parent = match &*root.lock().unwrap() {
+                DocumentLocation::Root(_) => break,
+                DocumentLocation::Attached { parent, link } => {
+                    path.push(link.clone());
+                    parent.clone()
+                }
+            };
+            root = parent;
+        }
+        path.reverse();
+        (root, path)
+    }
+
+    pub(crate) fn track_undo(&self, tracker: &Arc<UndoTracker>) -> PyResult<()> {
+        let mut observers = self.observers.lock().unwrap();
+        if observers.transaction_active {
+            return Err(PyRuntimeError::new_err("Cannot acquire transaction"));
+        }
+        observers.undo.retain(|tracker| tracker.strong_count() > 0);
+        observers.undo.push(Arc::downgrade(tracker));
+        Ok(())
+    }
+
+    fn with_location(location: DocumentLocation, guid: Uuid, client_id: ClientID) -> Self {
+        let doc = Arc::new(Mutex::new(location));
+        let observers = DocObservers {
+            document: Arc::downgrade(&doc),
+            ..DocObservers::default()
+        };
+        Doc {
+            doc,
+            guid,
+            client_id,
+            observers: Arc::new(Mutex::new(observers)),
+        }
+    }
+
+    pub(crate) fn from_subdoc(parent: Arc<DocumentSlot>, child: &_Doc) -> PyResult<Self> {
+        let guid = child.guid().clone();
+        let id = child.node_id()
+            .ok_or_else(|| PyRuntimeError::new_err("Subdocument is no longer attached"))?;
+        let link = SubdocLink { guid: guid.clone(), id };
+        Ok(Self::with_location(DocumentLocation::Attached { parent, link }, guid, child.client_id()))
+    }
+
+    fn attachment(&self) -> Option<(Arc<DocumentSlot>, SubdocLink)> {
+        match &*self.doc.lock().unwrap() {
+            DocumentLocation::Root(_) => None,
+            DocumentLocation::Attached { parent, link } => Some((parent.clone(), link.clone())),
+        }
+    }
+
+    pub(crate) fn attach(
+        &self,
+        parent: Arc<DocumentSlot>,
+        node: &mut NodeRef<&mut WriteTransaction<'static>>,
+        insert: impl FnOnce(&mut NodeRef<&mut WriteTransaction<'static>>, In<'static>),
+    ) -> PyResult<()> {
+        if node.txn().subdoc(&self.guid).is_some() {
+            return Err(PyValueError::new_err("A subdocument with this GUID already exists"));
+        }
+        let mut location = self.doc.lock().unwrap();
+        let child = match &mut *location {
+            DocumentLocation::Root(slot) => slot.take().ok_or_else(|| {
+                PyRuntimeError::new_err("Cannot insert a document that has an active transaction")
+            })?,
+            DocumentLocation::Attached { .. } => {
+                return Err(PyValueError::new_err("The subdocument is already attached"));
+            }
+        };
+        insert(node, In::Doc(child));
+        let id = node.txn().subdoc(&self.guid)
+            .and_then(_Doc::node_id)
+            .expect("A newly inserted subdocument has an item ID");
+        let link = SubdocLink { guid: self.guid.clone(), id };
+        *location = DocumentLocation::Attached { parent, link };
+        Ok(())
     }
     /// Internal: create a new Doc from a Snapshot and an original Doc
     pub fn _from_snapshot_impl(
-        original: &Self,
+        _original: &Self,
         snapshot: &crate::snapshot::Snapshot,
         txn: &Transaction,
     ) -> PyResult<Self> {
@@ -43,18 +138,17 @@ impl Doc {
         let txn_orig = t1.as_ref();
         // Create a new Doc with the same options as the original, but a new client ID
         let mut options = yrs::Options::default();
-        options.skip_gc = original.doc.skip_gc();
-        if let Some(collection_id) = original.doc.collection_id() {
-            options.collection_id = Some(collection_id);
-        }
-        options.guid = original.doc.guid();
-        let new_doc = yrs::Doc::with_options(options);
+        let original = txn_orig.doc();
+        options.skip_gc = original.skip_gc();
+        options.collection_id = original.collection_id().cloned();
+        options.guid = original.guid().clone();
+        let mut new_doc = yrs::Doc::with_options(options);
         // Encode the update from the snapshot
-        let mut encoder = yrs::updates::encoder::EncoderV1::new();
+        let mut encoder = EncoderV1::new();
         txn_orig
             .encode_state_from_snapshot(&snapshot.snapshot, &mut encoder)
-            .map_err(|err| match err {
-                yrs::error::Error::Gc => PyValueError::new_err(
+            .map_err(|err| match *err {
+                yrs::Error::Gc => PyValueError::new_err(
                     "Restoring a snapshot requires a document with skip_gc=True",
                 ),
                 err => PyRuntimeError::new_err(format!("Cannot restore snapshot: {}", err)),
@@ -64,18 +158,13 @@ impl Doc {
             let mut txn = new_doc.transact_mut();
             txn.apply_update(update).unwrap();
         }
-        // Ensure root types are present in the restored doc (recreate them if needed)
-        // Copy root type names and types from the original doc
-        for (name, root) in txn_orig.root_refs() {
-            match root {
-                yrs::Out::YText(_) => { let _ = new_doc.get_or_insert_text(name); },
-                yrs::Out::YArray(_) => { let _ = new_doc.get_or_insert_array(name); },
-                yrs::Out::YMap(_) => { let _ = new_doc.get_or_insert_map(name); },
-                yrs::Out::YXmlFragment(_) => { let _ = new_doc.get_or_insert_xml_fragment(name); },
-                _ => {}, // ignore unknown types
+        {
+            let mut txn = new_doc.transact_mut();
+            for (name, _) in txn_orig.root_refs() {
+                txn.node_mut(name);
             }
         }
-        Ok(Doc { doc: new_doc })
+        Ok(Doc::from(new_doc))
     }
 }
 
@@ -114,7 +203,7 @@ impl Doc {
             options.guid = Arc::<str>::from(guid);
         }
         let doc = _Doc::with_options(options);
-        Ok(Doc { doc })
+        Ok(Doc::from(doc))
     }
 
     #[staticmethod]
@@ -125,50 +214,57 @@ impl Doc {
     }
 
     fn guid(&mut self) -> String {
-        self.doc.guid().to_string()
+        self.guid.to_string()
     }
 
     fn client_id(&mut self) -> u64 {
-        self.doc.client_id().get()
+        self.client_id.get()
     }
 
     fn is_same(&self, other: &Doc) -> bool {
-        _Doc::ptr_eq(&self.doc, &other.doc)
+        if Arc::ptr_eq(&self.doc, &other.doc) {
+            return true;
+        }
+        match (self.attachment(), other.attachment()) {
+            (Some((parent, link)), Some((other_parent, other_link))) => {
+                Arc::ptr_eq(&parent, &other_parent) && link == other_link
+            }
+            _ => false,
+        }
     }
 
     fn contains_subdocs(&self, docs: Vec<PyRef<'_, Doc>>) -> Option<Vec<bool>> {
-        // The subdocuments are only known once the transactions are committed.
-        let txn = self.doc.try_transact().ok()?;
-        let mut indices: HashMap<Uuid, Vec<usize>> = HashMap::new();
-        for (index, doc) in docs.iter().enumerate() {
-            indices.entry(doc.doc.guid()).or_default().push(index);
-        }
-        let mut found = vec![false; docs.len()];
-        for subdoc in txn.subdocs() {
-            for &index in indices.get(&subdoc.guid()).into_iter().flatten() {
-                found[index] |= _Doc::ptr_eq(&docs[index].doc, subdoc);
-            }
-        }
-        Some(found)
+        let txn = Transaction::from_doc(self.doc.clone(), self.observers.clone(), None).ok()?;
+        let guard = txn.transaction().ok()?;
+        let txn = guard.as_ref().unwrap().as_ref();
+        let snapshot = txn.snapshot();
+        Some(docs.iter().map(|doc| {
+            let Some((parent, link)) = doc.attachment() else {
+                return false;
+            };
+            Arc::ptr_eq(&parent, &self.doc)
+                && !link.is_deleted(&snapshot.delete_set)
+                && txn.subdoc(&link.guid).and_then(_Doc::node_id).as_ref() == Some(&link.id)
+        }).collect())
+    }
+
+    fn get_or_insert_node(&self, txn: &Transaction, name: &str) -> PyResult<Node> {
+        let mut guard = txn.transaction()?;
+        let txn = guard.as_mut().unwrap().as_mut();
+        let id = NodeID::from(name);
+        txn.node_mut(id.clone());
+        Ok(Node::with_observers(id, Arc::downgrade(&self.observers)))
     }
 
     fn track_subdocs(&self) -> Option<SubdocChanges> {
-        let changes = Arc::new(Mutex::new((Vec::new(), Vec::new())));
-        let weak = Arc::downgrade(&changes);
-        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-        self.doc
-            .observe_subdocs(key, move |txn, event: &_SubdocsEvent| {
-                let Some(changes) = weak.upgrade() else {
-                    // the changes could not be unobserved when they were dropped
-                    txn.unobserve_subdocs(key);
-                    return;
-                };
-                let mut changes = changes.lock().unwrap();
-                changes.0.extend(event.added().cloned());
-                changes.1.extend(event.removed().cloned());
-            })
-            .ok()?;
-        Some(SubdocChanges { doc: self.doc.clone(), key, changes })
+        let changes = Arc::new(Mutex::new(HashSet::new()));
+        let mut observers = self.observers.lock().unwrap();
+        if observers.transaction_active {
+            return None;
+        }
+        observers.trackers.retain(|tracker| tracker.strong_count() > 0);
+        observers.trackers.push(Arc::downgrade(&changes));
+        Some(SubdocChanges { changes })
     }
 
     fn get_or_insert_text(
@@ -177,11 +273,7 @@ impl Doc {
         txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Text>> {
-        let mut _t = txn.transaction()?;
-        let t = _t.as_mut().unwrap().as_mut();
-        let text = t.get_or_insert_text(name);
-        let pytext: Py<Text> = Py::new(py, Text::from(text))?;
-        Ok(pytext)
+        Py::new(py, Text::from_node(self.get_or_insert_node(txn, name)?))
     }
 
     fn get_or_insert_array(
@@ -190,11 +282,7 @@ impl Doc {
         txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Array>> {
-        let mut _t = txn.transaction()?;
-        let t = _t.as_mut().unwrap().as_mut();
-        let shared = t.get_or_insert_array(name);
-        let pyshared: Py<Array> = Py::new(py, Array::from(shared))?;
-        Ok(pyshared)
+        Py::new(py, Array::from_node(self.get_or_insert_node(txn, name)?))
     }
 
     fn get_or_insert_map(
@@ -203,11 +291,7 @@ impl Doc {
         txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Map>> {
-        let mut _t = txn.transaction()?;
-        let t = _t.as_mut().unwrap().as_mut();
-        let shared = t.get_or_insert_map(name);
-        let pyshared: Py<Map> = Py::new(py, Map::from(shared))?;
-        Ok(pyshared)
+        Py::new(py, Map::from_node(self.get_or_insert_node(txn, name)?))
     }
 
     fn get_or_insert_xml_fragment(
@@ -215,25 +299,15 @@ impl Doc {
         txn: &mut Transaction,
         name: &str,
     ) -> PyResult<XmlFragment> {
-        let mut _t = txn.transaction()?;
-        let t = _t.as_mut().unwrap().as_mut();
-        Ok(t.get_or_insert_xml_fragment(name).into())
+        Ok(XmlFragment::from_node(self.get_or_insert_node(txn, name)?))
     }
 
     fn create_transaction(&self, py: Python<'_>) -> PyResult<Py<Transaction>> {
-        if let Ok(txn) = self.doc.try_transact_mut() {
-            let t: Py<Transaction> = Py::new(py, Transaction::from(txn))?;
-            return Ok(t);
-        }
-        Err(PyRuntimeError::new_err("Already in a transaction"))
+        Py::new(py, self.begin_transaction(None)?)
     }
 
     fn create_transaction_with_origin(&self, py: Python<'_>, origin: i128) -> PyResult<Py<Transaction>> {
-        if let Ok(txn) = self.doc.try_transact_mut_with(origin) {
-            let t: Py<Transaction> = Py::new(py, Transaction::from(txn))?;
-            return Ok(t);
-        }
-        Err(PyRuntimeError::new_err("Already in a transaction"))
+        Py::new(py, self.begin_transaction(Some(origin))?)
     }
 
     fn get_state(&self, txn: &Transaction) -> PyResult<Py<PyAny>> {
@@ -272,105 +346,255 @@ impl Doc {
         let t = t1.as_ref();
         let result = PyDict::new(py);
         for (k, v) in t.root_refs() {
-            result.set_item(k, v.into_py(py)).unwrap();
+            if let Out::Node(node) = v {
+                result.set_item(k, Py::new(py, Node::with_observers(node.id, Arc::downgrade(&self.observers)))?)?;
+            }
         }
         Ok(result.into())
     }
 
     pub fn observe(&mut self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
-        let target = self.doc.clone();
-        let (sub, callback) = Subscription::new(f, move |key| {
-            let _ = target.unobserve_transaction_cleanup(key);
-        });
-        self.doc
-            .observe_transaction_cleanup(callback.key, move |txn, event| {
-                if !event.delete_set.is_empty() || event.before_state != event.after_state {
-                    Python::attach(|py| {
-                        let Some(f) = callback.get(py) else {
-                            // Unsubscribing during a transaction cannot acquire a new one.
-                            txn.unobserve_transaction_cleanup(callback.key);
-                            return;
-                        };
-                        let scope = CallbackScope::new();
-                        let event = TransactionEvent::new(py, event, txn, scope.lifetime());
-                        if let Err(err) = f.call1(py, (event,)) {
-                            err.restore(py)
-                        }
-                    })
-                }
-            })
-            .map_err(|_| {
-                PyRuntimeError::new_err(
-                    "Cannot observe the document while a transaction is in progress",
-                )
-            })?;
-        let s: Py<Subscription> = Py::new(py, sub)?;
-        Ok(s)
+        self.subscribe(py, f, |observers| &mut observers.transactions)
+    }
+
+    fn observe_node(
+        &self,
+        py: Python<'_>,
+        node: &Node,
+        f: Py<PyAny>,
+    ) -> PyResult<Py<Subscription>> {
+        subscribe_node(py, &self.observers, node.id.clone(), false, f)
+    }
+
+    fn observe_node_deep(
+        &self,
+        py: Python<'_>,
+        node: &Node,
+        f: Py<PyAny>,
+    ) -> PyResult<Py<Subscription>> {
+        subscribe_node(py, &self.observers, node.id.clone(), true, f)
     }
 
     pub fn observe_subdocs(&mut self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
-        let target = self.doc.clone();
-        let (sub, callback) = Subscription::new(f, move |key| {
-            let _ = target.unobserve_subdocs(key);
-        });
-        self.doc
-            .observe_subdocs(callback.key, move |txn, event| {
-                Python::attach(|py| {
-                    let Some(f) = callback.get(py) else {
-                        txn.unobserve_subdocs(callback.key);
-                        return;
-                    };
-                    let event = SubdocsEvent::new(py, event);
-                    if let Err(err) = f.call1(py, (event,)) {
-                        err.restore(py)
-                    }
-                })
-            })
-            .map_err(|_| {
-                PyRuntimeError::new_err(
-                    "Cannot observe the document while a transaction is in progress",
-                )
-            })?;
-        let s: Py<Subscription> = Py::new(py, sub)?;
-        Ok(s)
+        self.subscribe(py, f, |observers| &mut observers.subdocs)
     }
 }
 
-/// The subdocuments added to and removed from a document by the transactions,
-/// since they were last taken.
+impl Doc {
+    fn subscribe(
+        &self,
+        py: Python<'_>,
+        f: Py<PyAny>,
+        callbacks: fn(&mut DocObservers) -> &mut BTreeMap<u64, Arc<Callback>>,
+    ) -> PyResult<Py<Subscription>> {
+        let observers = Arc::downgrade(&self.observers);
+        let (subscription, callback) = Subscription::new(f, move |key| {
+            if let Some(observers) = observers.upgrade() {
+                let callback = callbacks(&mut observers.lock().unwrap()).remove(&key);
+                drop(callback);
+            }
+        });
+        {
+            let mut observers = self.observers.lock().unwrap();
+            if observers.transaction_active {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot observe the document while a transaction is in progress",
+                ));
+            }
+            callbacks(&mut observers).insert(callback.key, Arc::new(callback));
+        }
+        Py::new(py, subscription)
+    }
+}
+
+type TrackedSubdocs = Mutex<HashSet<Uuid>>;
+
+#[derive(Clone)]
+struct NodeObserver {
+    id: NodeID,
+    deep: bool,
+    callback: Arc<Callback>,
+}
+
+pub(crate) fn subscribe_node(
+    py: Python<'_>,
+    registry: &Arc<Mutex<DocObservers>>,
+    id: NodeID,
+    deep: bool,
+    f: Py<PyAny>,
+) -> PyResult<Py<Subscription>> {
+    let observers = Arc::downgrade(registry);
+    let (subscription, callback) = Subscription::new(f, move |key| {
+        if let Some(observers) = observers.upgrade() {
+            let entry = observers.lock().unwrap().nodes.remove(&key);
+            drop(entry);
+        }
+    });
+    registry.lock().unwrap().nodes.insert(
+        callback.key,
+        NodeObserver { id, deep, callback: Arc::new(callback) },
+    );
+    Py::new(py, subscription)
+}
+
+#[derive(Default)]
+pub(crate) struct DocObservers {
+    pub(crate) document: Weak<DocumentSlot>,
+    pub(crate) transaction_active: bool,
+    transactions: BTreeMap<u64, Arc<Callback>>,
+    subdocs: BTreeMap<u64, Arc<Callback>>,
+    trackers: Vec<Weak<TrackedSubdocs>>,
+    nodes: BTreeMap<u64, NodeObserver>,
+    undo: Vec<Weak<UndoTracker>>,
+}
+
+pub(crate) struct DocReporter {
+    observers: Arc<Mutex<DocObservers>>,
+    subdocs: Subdocs,
+    pub(crate) error: Option<PyErr>,
+}
+
+impl DocReporter {
+    pub(crate) fn new(observers: Arc<Mutex<DocObservers>>) -> Self {
+        Self { observers, subdocs: Subdocs::default(), error: None }
+    }
+}
+
+impl Reporter for DocReporter {
+    type Encoder = EncoderV1;
+
+    fn subdocs(&mut self) -> Option<&mut Subdocs> {
+        Some(&mut self.subdocs)
+    }
+
+    fn committing(&mut self, txn: &ReadTransaction<'_>) {
+        let trackers = {
+            let mut observers = self.observers.lock().unwrap();
+            let trackers = observers.undo.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+            observers.undo.retain(|tracker| tracker.strong_count() > 0);
+            trackers
+        };
+        for tracker in trackers {
+            tracker.track(txn);
+        }
+        let callbacks = self.observers.lock().unwrap().nodes.values()
+            .filter(|observer| {
+                txn.is_modified(observer.id.clone(), false)
+                    || (observer.deep && txn.is_modified(observer.id.clone(), true))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if callbacks.is_empty() {
+            return;
+        }
+        Python::attach(|py| {
+            for NodeObserver { id, deep, callback } in callbacks {
+                let Some(f) = callback.get(py) else {
+                    continue;
+                };
+                let scope = CallbackScope::new();
+                let result = if deep {
+                    let mut modified = txn.modified_within(id.clone())
+                        .map(|node| (node.path(), node.id()))
+                        .collect::<Vec<_>>();
+                    modified.sort_by_key(|(path, _)| path.len());
+                    let prefix = txn.node(id).map_or(0, |node| node.path().len());
+                    let events = modified.into_iter()
+                        .map(|(path, id)| {
+                            let path = path.into_iter().skip(prefix).collect();
+                            NodeEvent::new(py, txn, Node::with_observers(id, Arc::downgrade(&self.observers)), path, scope.lifetime())
+                        })
+                        .collect::<PyResult<Vec<_>>>();
+                    events.and_then(|events| {
+                        if events.is_empty() {
+                            return Ok(());
+                        }
+                        f.call1(py, (PyList::new(py, events)?,)).map(|_| ())
+                    })
+                } else {
+                    NodeEvent::new(py, txn, Node::with_observers(id, Arc::downgrade(&self.observers)), Default::default(), scope.lifetime())
+                        .and_then(|event| f.call1(py, (event,)).map(|_| ()))
+                };
+                if let Err(err) = result {
+                    self.error.get_or_insert(err);
+                }
+            }
+        });
+    }
+
+    fn committed(&mut self, txn: &ReadTransaction<'_>) {
+        let subdocs_changed = !self.subdocs.added().is_empty()
+            || !self.subdocs.removed().is_empty()
+            || !self.subdocs.loaded().is_empty();
+        let (transactions, subdocs) = {
+            let mut observers = self.observers.lock().unwrap();
+            if subdocs_changed {
+                observers.trackers.retain(|tracker| {
+                    let Some(tracker) = tracker.upgrade() else {
+                        return false;
+                    };
+                    let mut changes = tracker.lock().unwrap();
+                    changes.extend(self.subdocs.added().iter().cloned());
+                    changes.extend(self.subdocs.removed().iter().cloned());
+                    true
+                });
+            }
+            let transactions = if txn.has_changes() {
+                observers.transactions.values().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let subdocs = if subdocs_changed {
+                observers.subdocs.values().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (transactions, subdocs)
+        };
+        if transactions.is_empty() && subdocs.is_empty() {
+            return;
+        }
+        Python::attach(|py| {
+            for callback in transactions {
+                if let Some(f) = callback.get(py) {
+                    let scope = CallbackScope::new();
+                    let event = TransactionEvent::new(py, txn, scope.lifetime());
+                    if let Err(err) = f.call1(py, (event,)) {
+                        self.error.get_or_insert(err);
+                    }
+                }
+            }
+            for callback in subdocs {
+                if let Some(f) = callback.get(py) {
+                    let event = SubdocsEvent::new(py, &self.subdocs);
+                    if let Err(err) = f.call1(py, (event,)) {
+                        self.error.get_or_insert(err);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// GUIDs whose membership may have changed since the previous call to take.
 #[pyclass]
 pub struct SubdocChanges {
-    doc: _Doc,
-    key: u64,
-    changes: Arc<Mutex<(Vec<_Doc>, Vec<_Doc>)>>,
+    changes: Arc<TrackedSubdocs>,
 }
 
 #[pymethods]
 impl SubdocChanges {
-    fn take(&self) -> Option<(Vec<Doc>, Vec<Doc>)> {
-        let mut changes = self.changes.lock().unwrap();
-        if changes.0.is_empty() && changes.1.is_empty() {
-            return None;
-        }
-        let (added, removed) = std::mem::take(&mut *changes);
-        Some((
-            added.into_iter().map(Doc::from).collect(),
-            removed.into_iter().map(Doc::from).collect(),
-        ))
-    }
-}
-
-impl Drop for SubdocChanges {
-    fn drop(&mut self) {
-        // If a transaction is in progress, the observer unobserves itself when it is called.
-        let _ = self.doc.unobserve_subdocs(self.key);
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.changes.lock().unwrap())
+            .into_iter()
+            .map(|guid| guid.to_string())
+            .collect()
     }
 }
 
 #[pyclass]
 pub struct TransactionEvent {
-    event: CallbackPtr<TransactionCleanupEvent>,
-    txn: CallbackPtr<TransactionMut<'static>>,
+    txn: CallbackPtr<ReadTransaction<'static>>,
     thread: ThreadAffinity,
     before_state: Option<Py<PyBytes>>,
     after_state: Option<Py<PyBytes>>,
@@ -382,14 +606,11 @@ pub struct TransactionEvent {
 impl TransactionEvent {
     fn new(
         py: Python<'_>,
-        event: &TransactionCleanupEvent,
-        txn: &TransactionMut,
+        txn: &ReadTransaction<'_>,
         lifetime: CallbackLifetime,
     ) -> Self {
-        let event = event as *const TransactionCleanupEvent;
-        let txn = unsafe { std::mem::transmute::<&TransactionMut, &TransactionMut<'static>>(txn) };
+        let txn = unsafe { std::mem::transmute::<&ReadTransaction<'_>, &ReadTransaction<'static>>(txn) };
         let mut transaction_event = TransactionEvent {
-            event: unsafe { CallbackPtr::new(event, lifetime.clone()) },
             txn: unsafe { CallbackPtr::new(txn, lifetime) },
             thread: ThreadAffinity::new(),
             before_state: None,
@@ -402,13 +623,6 @@ impl TransactionEvent {
             .update(py)
             .expect("New observer scope is valid");
         transaction_event
-    }
-
-    fn event(&self) -> PyResult<CallbackRef<'_, TransactionCleanupEvent>> {
-        self.event.borrow()
-    }
-    fn txn(&self) -> PyResult<CallbackRef<'_, TransactionMut<'static>>> {
-        self.txn.borrow()
     }
 }
 
@@ -433,7 +647,7 @@ impl TransactionEvent {
         Ok(if let Some(before_state) = &self.before_state {
             before_state.clone_ref(py).into_bound(py)
         } else {
-            let before_state = self.event()?.before_state.encode_v1();
+            let before_state = self.txn.borrow()?.before_state().encode_v1();
             let before_state = PyBytes::new(py, &before_state);
             self.before_state = Some(before_state.clone().unbind());
             before_state
@@ -446,7 +660,7 @@ impl TransactionEvent {
         Ok(if let Some(after_state) = &self.after_state {
             after_state.clone_ref(py).into_bound(py)
         } else {
-            let after_state = self.event()?.after_state.encode_v1();
+            let after_state = self.txn.borrow()?.after_state().encode_v1();
             let after_state = PyBytes::new(py, &after_state);
             self.after_state = Some(after_state.clone().unbind());
             after_state
@@ -459,7 +673,7 @@ impl TransactionEvent {
         Ok(if let Some(delete_set) = &self.delete_set {
             delete_set.clone_ref(py).into_bound(py)
         } else {
-            let delete_set = self.event()?.delete_set.encode_v1();
+            let delete_set = self.txn.borrow()?.delete_set().encode_v1();
             let delete_set = PyBytes::new(py, &delete_set);
             self.delete_set = Some(delete_set.clone().unbind());
             delete_set
@@ -472,7 +686,7 @@ impl TransactionEvent {
         Ok(if let Some(update) = &self.update {
             update.clone_ref(py).into_bound(py)
         } else {
-            let update = &*self.txn()?.encode_update_v1();
+            let update = &*self.txn.borrow()?.encode_update_v1();
             let update = PyBytes::new(py, &update);
             self.update = Some(update.clone().unbind());
             update
@@ -488,12 +702,12 @@ pub struct SubdocsEvent {
 }
 
 impl SubdocsEvent {
-    fn new<'py>(py: Python<'py>, event: &_SubdocsEvent) -> Self {
-        let added: Vec<String> = event.added().map(|d| d.guid().clone().to_string()).collect();
+    fn new<'py>(py: Python<'py>, event: &Subdocs) -> Self {
+        let added: Vec<String> = event.added().iter().map(ToString::to_string).collect();
         let added = PyList::new(py, added).unwrap().into_py_any(py).unwrap();
-        let removed: Vec<String> = event.removed().map(|d| d.guid().clone().to_string()).collect();
+        let removed: Vec<String> = event.removed().iter().map(ToString::to_string).collect();
         let removed = PyList::new(py, removed).unwrap().into_py_any(py).unwrap();
-        let loaded: Vec<String> = event.loaded().map(|d| d.guid().clone().to_string()).collect();
+        let loaded: Vec<String> = event.loaded().iter().map(ToString::to_string).collect();
         let loaded = PyList::new(py, loaded).unwrap().into_py_any(py).unwrap();
         SubdocsEvent {
             added,

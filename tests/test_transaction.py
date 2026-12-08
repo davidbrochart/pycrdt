@@ -4,7 +4,7 @@ from functools import partial
 
 import pytest
 from anyio import Event, create_task_group, fail_after, sleep, to_thread
-from pycrdt import Array, Doc, Map, ReadTransaction, Text, TextEvent, XmlFragment
+from pycrdt import Array, Doc, Map, Node, NodeEvent, ReadTransaction, Text, XmlFragment
 
 pytestmark = pytest.mark.anyio
 
@@ -24,11 +24,14 @@ def test_callback_transaction():
 
     def callback(event):
         target = event.target
+        assert isinstance(target, Node)
         doc = target.doc
-        with doc.transaction():
+        with doc.transaction() as txn:
             events.append(target.to_py())
-            with doc.transaction():
-                events.append(str(target))
+            with doc.transaction() as nested_txn:
+                assert nested_txn is txn
+                assert target.to_py() == events[-1]
+                assert event.path == []
 
     sub0 = text.observe(callback)  # noqa: F841
     sub1 = array.observe(callback)  # noqa: F841
@@ -39,12 +42,9 @@ def test_callback_transaction():
     array.append(1)
     map_["foo"] = "bar"
     assert events == [
-        "hello world",
-        "hello world",
-        [1],
-        "[1]",
-        {"foo": "bar"},
-        '{"foo":"bar"}',
+        {"name": None, "attrs": {}, "children": list("hello world")},
+        {"name": None, "attrs": {}, "children": [1]},
+        {"name": None, "attrs": {"foo": "bar"}, "children": []},
     ]
 
 
@@ -125,7 +125,7 @@ def test_observe_callback_params(method):
     if method == "observe_deep":
         assert len(event) == 1
         event = event[0]
-    assert isinstance(event, TextEvent)
+    assert isinstance(event, NodeEvent)
     assert isinstance(event.transaction, ReadTransaction)
 
 

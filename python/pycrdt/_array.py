@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar, cast, overload
 
-from ._base import BaseDoc, BaseEvent, BaseType, Sequence, Typed, base_types, event_types
+from ._base import BaseDoc, BaseType, Sequence, Typed, base_types
+from ._node import Node, NodeEvent
 from ._pycrdt import Array as _Array
-from ._pycrdt import ArrayEvent as _ArrayEvent
 from ._pycrdt import Subscription
 
 if TYPE_CHECKING:
@@ -364,28 +364,9 @@ class Array(Sequence, Generic[T]):
                 py[idx] = val.to_py()
         return py
 
-    def observe(self, callback: Callable[[ArrayEvent], None]) -> Subscription:
-        """
-        Subscribes a callback to be called with the array event.
-
-        Args:
-            callback: The callback to call with the [ArrayEvent][pycrdt.ArrayEvent].
-        """
-        return super().observe(cast(Callable[[BaseEvent], None], callback))
-
-
-class ArrayEvent(BaseEvent):
-    """
-    An array change event.
-
-    Attributes:
-        target (Array): The changed array.
-        delta (list[dict[str, Any]]): A list of items describing the changes.
-        path (list[int | str]): A list with the indices pointing to the array that was changed.
-        transaction (ReadTransaction): The transaction this change was done in.
-    """
-
-    __slots__ = "target", "delta", "path", "transaction"
+    def observe(self, callback: Callable[[NodeEvent], None]) -> Subscription:
+        """Subscribe to direct changes to this array node."""
+        return super().observe(callback)
 
 
 class ArrayIterator:
@@ -449,17 +430,25 @@ class TypedArray(Typed, Generic[T]):
     type: T
     _: Array
 
-    def __init__(self, array: TypedArray | Array | None = None) -> None:
+    def __init__(self, array: TypedArray | Array | Node | None = None) -> None:
         super().__init__()
         if array is None:
             array = Array()
         elif isinstance(array, TypedArray):
             array = array._
+        elif isinstance(array, Node):
+            array = Array(_doc=array.doc, _integrated=array.integrated.as_array())
         self._ = array
         self.__dict__["type"] = self.__dict__["annotations"]["type"]
 
     def __getitem__(self, key: int) -> T:
-        return self.__dict__["type"](self._[key])
+        item_type = self.__dict__["type"]
+        value = self._[key]
+        if isinstance(value, Node):
+            view = value._as_type(item_type)
+            if view is not value or item_type is Node:
+                return cast(T, view)
+        return item_type(value)
 
     def __setitem__(self, key: int, value: T) -> None:
         item = value._ if isinstance(value, Typed) else value
@@ -478,4 +467,3 @@ class TypedArray(Typed, Generic[T]):
 
 
 base_types[_Array] = Array
-event_types[_ArrayEvent] = ArrayEvent

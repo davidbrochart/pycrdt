@@ -73,6 +73,7 @@ class Doc(BaseDoc, Generic[T]):
             Model=Model,
             allow_multithreading=allow_multithreading,
         )
+        self._root_views: dict[str, Any] = {}
         for k, v in init.items():
             self[k] = v
         if Model is not None:
@@ -245,6 +246,7 @@ class Doc(BaseDoc, Generic[T]):
             integrated = value._get_or_insert(key, self)
             prelim = value._integrate(self, integrated)
             value._init(prelim)
+            self._root_views.setdefault(key, integrated)
 
     def __getitem__(self, key: str) -> T:
         """
@@ -309,14 +311,11 @@ class Doc(BaseDoc, Generic[T]):
     def _roots(self) -> dict[str, T]:
         with self.transaction() as txn:
             assert txn._txn is not None
-            return {
-                key: (
-                    None
-                    if val is None
-                    else cast(Type[T], base_types[type(val)])(_integrated=val, _doc=self)
-                )
-                for key, val in self._doc.roots(txn._txn).items()
-            }
+            roots: dict[str, T] = {}
+            for key, node in self._doc.roots(txn._txn).items():
+                view = self._root_views.get(key, node)
+                roots[key] = cast(Type[T], base_types[type(view)])(_integrated=view, _doc=self)
+            return roots
 
     def observe(
         self,

@@ -145,15 +145,14 @@ class BaseDoc:
             if self._subdoc_changes is not None:
                 self._check_new_subdocs(evicted)
             return
-        changes = self._subdoc_changes.take()
-        if changes is not None:
-            added, removed = changes
-            for doc in removed:
-                self._forget_subdoc(doc, evicted)
-            for doc in added:
-                subdoc = self._find_subdoc(doc)
-                if subdoc is not None:
-                    self._new_subdocs.pop(id(subdoc), None)
+        changed_subdocs = [
+            subdoc
+            for guid in self._subdoc_changes.take()
+            for subdoc in self._subdocs.get(guid, ())
+        ]
+        if changed_subdocs:
+            self._new_subdocs.update((id(subdoc), subdoc) for subdoc in changed_subdocs)
+            self._check_subdocs(changed_subdocs, evicted)
         for subdoc in inserted:
             if id(subdoc) in self._new_subdocs:
                 # inserted and removed in the same transaction
@@ -167,15 +166,18 @@ class BaseDoc:
             self._check_new_subdocs(evicted)
 
     def _check_new_subdocs(self, evicted: list[BaseDoc]) -> None:
-        subdocs = list(self._new_subdocs.values())
+        self._check_subdocs(list(self._new_subdocs.values()), evicted)
+
+    def _check_subdocs(self, subdocs: list[BaseDoc], evicted: list[BaseDoc]) -> None:
         found = self._doc.contains_subdocs([subdoc._doc for subdoc in subdocs])
         if found is None:  # pragma: no cover
             # a transaction is in progress outside of the transaction lock, check them later
             return
         for subdoc, in_doc in zip(subdocs, found):
-            if not in_doc:
+            if in_doc:
+                self._new_subdocs.pop(id(subdoc), None)
+            else:
                 self._forget_subdoc(subdoc._doc, evicted)
-        self._new_subdocs.clear()
 
 
 class BaseType(ABC):
@@ -476,6 +478,8 @@ class Typed:
     if not TYPE_CHECKING:
 
         def __getattr__(self, key: str) -> Any:
+            from ._node import Node
+
             annotations = self.__dict__["annotations"]
             if key not in annotations:
                 raise AttributeError(f'"{type(self).mro()[0]}" has no attribute "{key}"')
@@ -487,6 +491,8 @@ class Typed:
                 raise AttributeError(f'"{type(self).mro()[0]}" has no attribute "{key}"') from None
             if hasattr(expected_type, "mro") and Typed in expected_type.mro():
                 return expected_type(value)
+            if isinstance(value, Node):
+                return value._as_type(expected_type)
             return value
 
         def __setattr__(self, key: str, value: Any) -> None:

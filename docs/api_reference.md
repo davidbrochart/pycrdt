@@ -7,7 +7,6 @@
       members:
       - BaseType
       - Array
-      - ArrayEvent
       - Assoc
       - Awareness
       - Channel
@@ -16,8 +15,9 @@
       - UnsubscribableStream
       - Encoder
       - Map
-      - MapEvent
       - NewTransaction
+      - Node
+      - NodeEvent
       - Provider
       - ReadTransaction
       - Snapshot
@@ -26,7 +26,6 @@
       - Subscription
       - SubdocsEvent
       - Text
-      - TextEvent
       - Transaction
       - TransactionEvent
       - TypedArray

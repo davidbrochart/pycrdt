@@ -1,8 +1,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use yrs::{StickyIndex as _StickyIndex, Assoc};
-use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
+use yrs::lib0::{Decode, Encode};
 use crate::Transaction;
 
 #[pyclass]

@@ -6,13 +6,12 @@ from typing import (
     Generic,
     Iterable,
     TypeVar,
-    cast,
     overload,
 )
 
-from ._base import BaseDoc, BaseEvent, BaseType, Typed, base_types, event_types
+from ._base import BaseDoc, BaseType, Typed, base_types
+from ._node import Node, NodeEvent
 from ._pycrdt import Map as _Map
-from ._pycrdt import MapEvent as _MapEvent
 from ._pycrdt import Subscription
 
 if TYPE_CHECKING:
@@ -311,14 +310,9 @@ class Map(BaseType, Generic[T]):
         """
         self._init(value)
 
-    def observe(self, callback: Callable[[MapEvent], None]) -> Subscription:
-        """
-        Subscribes a callback to be called with the map event.
-
-        Args:
-            callback: The callback to call with the [MapEvent][pycrdt.MapEvent].
-        """
-        return super().observe(cast(Callable[[BaseEvent], None], callback))
+    def observe(self, callback: Callable[[NodeEvent], None]) -> Subscription:
+        """Subscribe to direct changes to this map node."""
+        return super().observe(callback)
 
 
 class TypedMap(Typed):
@@ -350,28 +344,15 @@ class TypedMap(Typed):
 
     _: Map
 
-    def __init__(self, map: TypedMap | Map | None = None) -> None:
+    def __init__(self, map: TypedMap | Map | Node | None = None) -> None:
         super().__init__()
         if map is None:
             map = Map()
         elif isinstance(map, TypedMap):
             map = map._
+        elif isinstance(map, Node):
+            map = Map(_doc=map.doc, _integrated=map.integrated.as_map())
         self._ = map
 
 
-class MapEvent(BaseEvent):
-    """
-    A map change event.
-
-    Attributes:
-        target (Map): The changed map.
-        delta (list[dict[str, Any]]): A list of items describing the changes.
-        path (list[int | str]): A list with the indices pointing to the map that was changed.
-        transaction (ReadTransaction): The transaction this change was done in.
-    """
-
-    __slots__ = "target", "keys", "path", "transaction"
-
-
 base_types[_Map] = Map
-event_types[_MapEvent] = MapEvent

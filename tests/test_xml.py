@@ -1,5 +1,5 @@
 import pytest
-from pycrdt import Array, Doc, Map, Text, XmlElement, XmlFragment, XmlText
+from pycrdt import Array, Doc, Map, Node, NodeEvent, Text, XmlElement, XmlFragment, XmlText
 
 
 def test_plain_text():
@@ -13,6 +13,21 @@ def test_plain_text():
         frag.children.append("!")
 
     assert str(frag) == "Hello, World!"
+
+
+def test_xml_node_roundtrip():
+    sender = Doc({"xml": XmlFragment([XmlElement("p", {"class": "intro"}, [XmlText("Hello")])])})
+    receiver = Doc()
+    receiver.apply_update(sender.get_update())
+
+    root = receiver.get("xml", type=XmlFragment)
+    assert str(root) == '<p class="intro">Hello</p>'
+    child = root.children[0]
+    assert isinstance(child, XmlElement)
+    assert child.tag == "p"
+    assert child.attributes["class"] == "intro"
+    assert isinstance(child.children[0], XmlText)
+    assert child.children[0].parent == child
 
 
 def test_api():
@@ -146,9 +161,10 @@ def test_text():
     text0 = Text("bar")
     text.insert_embed(0, text0)
     diff = text.diff()
-    assert isinstance(diff[0][0], Text)
-    assert isinstance(diff[1][0], Map)
-    assert isinstance(diff[2][0], Array)
+    assert all(isinstance(value, Node) for value, _ in diff[:3])
+    assert str(diff[0][0]) == "bar"
+    assert diff[1][0].attrs() == {"key": "val"}
+    assert diff[2][0].children() == ["foo", 2]
     assert diff[3:] == [
         ("dbye", None),
         (" World!", {"href": "some-url"}),
@@ -370,21 +386,36 @@ def test_observe():
     fragment.children.append(XmlElement("em", None, ["This is a test"]))
     assert len(events) == 1
     assert len(events[0]) == 1
-    assert events[0][0].children_changed is True
-    assert str(events[0][0].target) == "Hello world!<em>This is a test</em>"
-    assert events[0][0].path == []
-    assert len(events[0][0].delta) == 2
-    assert events[0][0].delta[0]["retain"] == 1
-    assert str(events[0][0].delta[1]["insert"][0]) == "<em>This is a test</em>"
+    event = events[0][0]
+    assert isinstance(event, NodeEvent)
+    assert event.target.to_xml() == "Hello world!<em>This is a test</em>"
+    assert event.path == []
+    assert event.delta == {
+        "type": "delta",
+        "children": [
+            {"type": "retain", "retain": 1},
+            {
+                "type": "insert",
+                "insert": [{"name": "em", "children": [{"children": ["This is a test"]}]}],
+            },
+        ],
+    }
 
     events.clear()
     fragment.children[0].format(1, 3, {"bold": True})
 
     assert len(events) == 1
     assert len(events[0]) == 1
-    assert str(events[0][0].target) == "H<bold>el</bold>lo world!"
-    assert events[0][0].delta[0] == {"retain": 1}
-    assert events[0][0].delta[1] == {"retain": 2, "attributes": {"bold": True}}
+    event = events[0][0]
+    assert event.target.to_xml() == "H<bold>el</bold>lo world!"
+    assert event.path == [0]
+    assert event.delta == {
+        "type": "delta",
+        "children": [
+            {"type": "retain", "retain": 1},
+            {"type": "retain", "retain": 2, "format": {"bold": True}},
+        ],
+    }
 
 
 def test_xml_in_array():
@@ -395,7 +426,7 @@ def test_xml_in_array():
     frag.children.append("Test XML!")
 
     assert len(array) == 1
-    assert str(array[0]) == "Test XML!"
+    assert array[0].to_xml() == "Test XML!"
 
     with pytest.raises(TypeError):
         array.append(XmlText())
@@ -412,7 +443,7 @@ def test_xml_in_map():
 
     assert len(map) == 1
     assert "testxml" in map
-    assert str(map["testxml"]) == "Test XML!"
+    assert map["testxml"].to_xml() == "Test XML!"
 
     with pytest.raises(TypeError):
         map["testtext"] = XmlText()

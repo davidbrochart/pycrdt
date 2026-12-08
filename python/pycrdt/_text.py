@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from ._base import BaseEvent, BaseType, Sequence, base_types, event_types
+from ._base import BaseType, Sequence, base_types
+from ._node import NodeEvent
 from ._pycrdt import Subscription
 from ._pycrdt import Text as _Text
-from ._pycrdt import TextEvent as _TextEvent
 
 if TYPE_CHECKING:
     from ._doc import Doc
@@ -297,8 +297,7 @@ class Text(Sequence):
             A list of formatted chunks that the current text corresponds to.
                 Each list item is a tuple containing the chunk's content and formatting attributes.
                 The content is usually the text as a string, but may be other data for embedded
-                objects. Embedded shared types are returned as their pycrdt type (e.g. an
-                [Array][pycrdt.Array], [Map][pycrdt.Map] or [Text][pycrdt.Text]).
+                objects. Embedded shared nodes are returned as [Node][pycrdt.Node] objects.
         """
         with self.doc.transaction() as txn:
             return [
@@ -306,29 +305,9 @@ class Text(Sequence):
                 for value, attrs in self.integrated.diff(txn._txn)
             ]
 
-    def observe(self, callback: Callable[[TextEvent], None]) -> Subscription:
-        """
-        Subscribes a callback to be called with the text event.
-
-        Args:
-            callback: The callback to call with the [TextEvent][pycrdt.TextEvent].
-        """
-        return super().observe(cast(Callable[[BaseEvent], None], callback))
-
-
-class TextEvent(BaseEvent):
-    """
-    A text change event.
-
-    Attributes:
-        target (Text): The changed text.
-        delta (list[dict[str, Any]]): A list of items describing the changes.
-        path (list[int | str]): A list with the indices pointing to the text that was changed.
-        transaction (ReadTransaction): The transaction this change was done in.
-    """
-
-    __slots__ = "target", "delta", "path", "transaction"
+    def observe(self, callback: Callable[[NodeEvent], None]) -> Subscription:
+        """Subscribe to direct changes to this text node."""
+        return super().observe(callback)
 
 
 base_types[_Text] = Text
-event_types[_TextEvent] = TextEvent

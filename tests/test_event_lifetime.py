@@ -56,9 +56,7 @@ def subscribe(doc, target, kind, deep, callback):
 def event_fields(kind):
     if kind == "doc":
         return ["before_state", "after_state", "delete_set", "update"]
-    if kind.startswith("xml"):
-        return ["target", "path", "delta", "keys", "children_changed"]
-    return ["target", "path", "keys" if kind == "map" else "delta"]
+    return ["target", "path", "delta"]
 
 
 CASES = [(kind, deep) for kind in KINDS for deep in (False, True) if kind != "doc" or not deep]
@@ -75,17 +73,14 @@ def test_uncached_event_access_after_callback(kind, deep):
     assert len(events) == 1
     event = events.pop()
     try:
-        # XML fields are already owned; transaction update bytes are eager too.
-        if not kind.startswith("xml"):
+        # Node event fields and transaction update bytes are owned.
+        if kind == "doc":
             for field in event_fields(kind):
-                if kind == "doc" and field == "update":
+                if field == "update":
                     assert isinstance(event.update, bytes)
                     continue
                 with pytest.raises(RuntimeError, match=EXPIRED):
                     getattr(event, field)
-            if kind != "doc":
-                with pytest.raises(RuntimeError, match=EXPIRED):
-                    repr(event)
         with pytest.raises(RuntimeError, match=EXPIRED):
             event.transaction
     finally:
@@ -219,11 +214,11 @@ def test_all_deep_events_expire_together():
 
     sub = root.integrated.observe_deep(callback)
     with doc.transaction():
-        root["first"]["key"] = "a"
-        root["second"]["key"] = "b"
+        root["first"].set_attr("key", "a")
+        root["second"].set_attr("key", "b")
     for event, txn in zip(events, transactions):
         with pytest.raises(RuntimeError, match=EXPIRED):
-            event.keys
+            event.transaction
         with pytest.raises(RuntimeError, match=EXPIRED):
             txn.origin()
     sub.drop()

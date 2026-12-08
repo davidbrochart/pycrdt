@@ -197,6 +197,16 @@ async def main():
 run(main)
 ```
 
+## Subdocuments
+
+After you insert a `Doc` into an array or map, you can continue editing it through the
+original Python object. A parent can contain one subdocument per GUID. A handle to a
+removed or replaced subdocument raises `RuntimeError` when you open a transaction on it.
+
+An attached subdocument and its parent share one Rust document tree. Look up the
+subdocument before starting its transaction, and finish that transaction before opening
+another on the parent or a sibling.
+
 ## Events
 
 ### Shared data events
@@ -205,12 +215,13 @@ Changes to shared data can be observed in order to react on them. For instance, 
 a text editor should insert the character in the text shown to the user. This is done by registering callbacks.
 
 ```py
-from pycrdt import TextEvent
+from pycrdt import NodeEvent
 
 
-def handle_changes(event: TextEvent):
-    # process the event
-    ...
+def handle_changes(event: NodeEvent):
+    for operation in event.delta.get("children", []):
+        # Process the text operation.
+        ...
 
 
 text0_subscription_id = text0.observe(handle_changes)
@@ -221,6 +232,11 @@ The subscription ID can be used to unregister the callback later.
 ```py
 text0.unobserve(text0_subscription_id)
 ```
+
+Array, map, and XML observers also receive `NodeEvent`. Read ordered edits from
+`event.delta["children"]` and attribute changes from `event.delta["attrs"]` when those
+sections are present.
+`XmlEvent` remains available as an alias for `NodeEvent`.
 
 For container data types like `Array` and `Map`, it can be useful to observe changes that are deeply nested in the hierarchy.
 For instance, you may want to observe all changes that happen in `array0`, including changes in `map1`:
@@ -239,10 +255,10 @@ at index 2 is deleted, but not for changes happening in `map1`. Use the `observe
 a list of events.
 
 ```py
-from pycrdt import ArrayEvent
+from pycrdt import NodeEvent
 
 
-def handle_deep_changes(events: list[ArrayEvent]):
+def handle_deep_changes(events: list[NodeEvent]):
     # process the events
     ...
 
