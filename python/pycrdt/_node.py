@@ -3,7 +3,15 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, get_origin
 
-from ._base import BaseDoc, BaseEvent, BaseType, base_types, event_types, observe_callback, observe_deep_callback
+from ._base import (
+    BaseDoc,
+    BaseEvent,
+    BaseType,
+    base_types,
+    event_types,
+    observe_callback,
+    observe_deep_callback,
+)
 from ._pycrdt import Node as _Node
 from ._pycrdt import NodeEvent as _NodeEvent
 from ._pycrdt import Subscription
@@ -140,8 +148,7 @@ class Node(BaseType):
                     for key, value in self.attrs().items()
                 },
                 "children": [
-                    value.to_py() if isinstance(value, Node) else value
-                    for value in self.children()
+                    value.to_py() if isinstance(value, Node) else value for value in self.children()
                 ],
             }
 

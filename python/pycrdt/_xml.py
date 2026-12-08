@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING, Iterator, overload
 
 from ._base import BaseType, base_types
 from ._pycrdt import XmlElement as _XmlElement
-from ._node import NodeEvent as XmlEvent
 from ._pycrdt import XmlFragment as _XmlFragment
 from ._pycrdt import XmlText as _XmlText
 

@@ -146,9 +146,7 @@ class BaseDoc:
                 self._check_new_subdocs(evicted)
             return
         changed_subdocs = [
-            subdoc
-            for guid in self._subdoc_changes.take()
-            for subdoc in self._subdocs.get(guid, ())
+            subdoc for guid in self._subdoc_changes.take() for subdoc in self._subdocs.get(guid, ())
         ]
         if changed_subdocs:
             self._new_subdocs.update((id(subdoc), subdoc) for subdoc in changed_subdocs)

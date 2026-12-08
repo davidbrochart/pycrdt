@@ -79,8 +79,9 @@ class Doc:
         Returns a subscription that can be used to unsubscribe."""
 
     def observe_node(self, node: Node, callback: Callable[[NodeEvent], None]) -> Subscription: ...
-    def observe_node_deep(self, node: Node, callback: Callable[[list[NodeEvent]], None]) -> Subscription: ...
-
+    def observe_node_deep(
+        self, node: Node, callback: Callable[[list[NodeEvent]], None]
+    ) -> Subscription: ...
     def observe_subdocs(self, callback: Callable[[SubdocsEvent], None]) -> Subscription:
         """Subscribes a callback to be called with the shared document subdoc change event.
         Returns a subscription that can be used to unsubscribe."""
@@ -314,7 +315,6 @@ class XmlFragment:
 
 class XmlElement:
     def tag(self, txn: Transaction) -> str | None: ...
-
     def parent(self, txn: Transaction) -> XmlFragment | XmlElement | XmlText | None:
         """Returns the parent of the XML element, if any."""
 
@@ -432,7 +432,6 @@ class UndoManager:
     def expand_scope_array(self, doc: Doc, scope: Array) -> None: ...
     def expand_scope_map(self, doc: Doc, scope: Map) -> None: ...
     def expand_scope_xmlfragment(self, doc: Doc, scope: XmlFragment) -> None: ...
-
     def include_origin(self, origin: int) -> None:
         """Extends a list of origins tracked by current undo manager by a given origin."""
 
