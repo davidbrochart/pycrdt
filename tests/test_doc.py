@@ -6,7 +6,7 @@ from textwrap import dedent
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group, sleep
 from anyio.abc import TaskStatus
-from pycrdt import Array, Doc, Map, Node, NodeEvent, Text
+from pycrdt import Array, Doc, Map, Node, NodeEvent, Text, XmlEvent
 
 pytestmark = pytest.mark.anyio
 
@@ -106,6 +106,23 @@ def test_node_event_combines_attribute_and_child_changes():
     node.unobserve(subscription)
     node.set_attr("title", "Changed")
     assert len(events) == 1
+
+
+def test_node_observe_deep():
+    doc = Doc()
+    root = doc.get("root", type=Node)
+    child = root.set_node_attr("child")
+    events = []
+    subscription = root.observe_deep(events.extend)
+
+    child.insert_text(0, "hello")
+
+    [event] = events
+    assert XmlEvent is NodeEvent
+    assert isinstance(event, XmlEvent)
+    assert event.path == ["child"]
+    assert str(event).startswith("{target: hello, delta: ")
+    root.unobserve(subscription)
 
 
 def test_node_event_delta_matches_yjs_shape():
@@ -315,7 +332,7 @@ def test_subdocument_transaction_can_retry_after_parent_transaction():
     with parent.transaction():
         with pytest.raises(RuntimeError, match="Already in a transaction"):
             with child.new_transaction(timeout=0):
-                pytest.fail("child acquired its parent's active document")
+                pytest.fail("child acquired its parent's active document")  # pragma: no cover
 
     with child.new_transaction(timeout=0):
         child.get("text", type=Text).insert(0, "recovered")

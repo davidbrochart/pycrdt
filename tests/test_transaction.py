@@ -4,7 +4,17 @@ from functools import partial
 
 import pytest
 from anyio import Event, create_task_group, fail_after, sleep, to_thread
-from pycrdt import Array, Doc, Map, Node, NodeEvent, ReadTransaction, Text, XmlFragment
+from pycrdt import (
+    Array,
+    Doc,
+    Map,
+    Node,
+    NodeEvent,
+    ReadTransaction,
+    Text,
+    XmlFragment,
+    _transaction,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -554,3 +564,26 @@ async def test_async_transaction_after_observer_error(anyio_backend):
     async with doc.transaction():
         map0["key1"] = "val1"
     assert len(events) == 1
+
+
+@pytest.mark.parametrize("multithreading", [False, True])
+@pytest.mark.parametrize("method", ["transaction", "new_transaction"])
+async def test_async_transaction_releases_lock_on_entry_failure(
+    monkeypatch, multithreading, method
+):
+    doc = Doc(allow_multithreading=multithreading)
+    transaction = getattr(doc, method)
+
+    class FailingTaskGroup:
+        async def __aenter__(self):
+            raise RuntimeError("could not enter task group")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_transaction, "create_task_group", FailingTaskGroup)
+        with pytest.raises(RuntimeError, match="could not enter task group"):
+            await transaction(origin="first").__aenter__()
+
+    assert doc._origins == {}
+    with fail_after(5):
+        async with transaction(origin="second") as txn:
+            assert txn.origin == "second"

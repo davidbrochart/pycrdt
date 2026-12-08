@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from pycrdt import Array, Doc, Map, TypedArray, TypedDoc, TypedMap
+from pycrdt import Array, Doc, Map, Text, TypedArray, TypedDoc, TypedMap
 
 
 def test_typed_init():
@@ -115,6 +115,33 @@ def test_typed_array_nested_map():
     array.append(MyTypedMap0())
     array[0].k0 = True
     assert array[0].k0 is True
+
+
+class NestedArrays(TypedArray[Array[int]]):
+    type: Array[int]
+
+
+class NestedViews(TypedMap):
+    arrays: NestedArrays
+    mapping: Map
+    text: Text
+
+
+def test_typed_nested_node_views():
+    doc = Doc({"root": Map()})
+    root = NestedViews(doc.get("root", type=Map))
+    root.arrays = NestedArrays()
+    root.mapping = Map()
+    root.text = Text()
+
+    root.arrays.append(Array([1]))
+    root.arrays[0].append(2)
+    root.mapping["key"] = "value"
+    root.text.insert(0, "hello")
+
+    assert root.arrays[0].to_py() == [1, 2]
+    assert root.mapping["key"] == "value"
+    assert str(root.text) == "hello"
 
 
 def test_typed_missing_key():

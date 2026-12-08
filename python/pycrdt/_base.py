@@ -31,6 +31,7 @@ from ._transaction import ReadTransaction, Transaction
 
 if TYPE_CHECKING:
     from ._doc import Doc
+    from ._node import NodeEvent
 
 
 base_types: dict[Any, type[BaseType | BaseDoc]] = {}
@@ -278,7 +279,7 @@ class BaseType(ABC):
     def type_name(self) -> str:
         return self._type_name
 
-    def observe(self, callback: Callable[[BaseEvent], None]) -> Subscription:
+    def observe(self, callback: Callable[[NodeEvent], None]) -> Subscription:
         _callback = partial(observe_callback, callback, self.doc)
         subscription = self.integrated.observe(_callback)
         self.doc._subscriptions.append(subscription)
